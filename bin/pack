@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# pack — build review context for a diff. Three layers:
+#   1. hot files (changed), full bodies, line numbers
+#   2. subsystem scope (module dirs of hot source files), tree-sitter signatures
+#   3. whole-repo manifest (directory tree, no file contents)
+# Prints token totals and a model recommendation at the end.
+#
+# Usage:
+#   pack [git-ref]     diff against ref (default: merge-base with main)
+#   pack --staged      diff staged changes
+#   pack --stats       show usage history
+# Output: .pi/pack.xml in the repo root that owns the diff files.
+
+set -euo pipefail
+
+REF="${1:-}"
+HISTORY="$HOME/.pi/agent/pack-history.jsonl"
+BUDGET_CHARS=1800000   # ~500k tokens for layer 2, leaving room for layers 1 and 3.
+
+# Directories that must never enter the pack. .pi and .pi-subagents hold
+# previous packs and agent artifacts: including them makes pack eat itself.
+JUNK_RE='^(\.pi|\.pi-subagents|\.git|dist|bin|vendor|node_modules|\.venv|target|build)(/|$)'
+IGNORE='**/.pi/**,**/.pi-subagents/**,**/dist/**,**/bin/**,**/vendor/**,**/node_modules/**,**/*_test.go,**/*.pb.go,**/*_pb2.py,**/testdata/**,**/*.golden,**/*.snap'
+
+# ── pack --stats ──────────────────────────────────────────────────────────
+if [ "$REF" = "--stats" ]; then
+  if [ ! -f "$HISTORY" ]; then echo "pack: no runs recorded yet"; exit 0; fi
+  node -e '
+    const fs=require("fs");
+    const rows=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean).map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean);
+    const sorted=[...rows].sort((a,b)=>a.est_tokens-b.est_tokens);
+    const median=sorted[Math.floor(sorted.length/2)].est_tokens;
+    const fits=rows.filter(r=>r.est_tokens<800000).length;
+    console.log(`pack: ${rows.length} runs | median ${Math.round(median/1000)}k tokens | ${fits}/${rows.length} fit a 1M window`);
+    for(const r of rows.slice(-5)) console.log(`  ${r.ts.slice(5,16)} ${r.repo} ${r.hot_files}f ${Math.round(r.est_tokens/1000)}k ${r.scope||""}`.slice(0,110));
+  ' "$HISTORY"
+  exit 0
+fi
+
+# ── find the changed files ────────────────────────────────────────────────
+if [ "$REF" = "--staged" ]; then
+  HOT_RAW=$(git diff --name-only --cached)
+elif [ -n "$REF" ]; then
+  HOT_RAW=$(git diff --name-only "$REF")
+else
+  BASE=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo "HEAD~1")
+  HOT_RAW=$(git diff --name-only "$BASE" 2>/dev/null || true)
+  HOT_RAW=$(printf '%s\n%s\n' "$HOT_RAW" "$(git status --porcelain | awk '{print $2}')" | sort -u | grep -v '^$' || true)
+fi
+
+# Drop junk paths and files that no longer exist on disk.
+HOT=$(printf '%s\n' "$HOT_RAW" | grep -vE "$JUNK_RE" | while read -r f; do
+  [ -n "$f" ] && [ -f "$f" ] && echo "$f"
+done || true)
+
+if [ -z "${HOT// /}" ]; then
+  echo "pack: no reviewable changed files found" >&2
+  exit 1
+fi
+
+ROOT=$(git rev-parse --show-toplevel)
+mkdir -p "$ROOT/.pi"
+OUT="$ROOT/.pi/pack.xml"
+
+# ── layer 2 scope, derived from source files only ─────────────────────────
+# Docs and root-level files do not define a subsystem. Deriving scope from
+# them produced whole-repo packs (one run hit 192M tokens).
+scope_at_depth() {
+  local depth="$1"
+  printf '%s\n' "$HOT" \
+    | grep -E '\.(go|ts|tsx|js|jsx|py|rs|java|rb|sql|proto|graphql)$' \
+    | while read -r f; do
+        d=$(dirname "$f")
+        [ "$d" = "." ] && continue
+        echo "$d" | cut -d/ -f1-"$depth"
+      done \
+    | grep -vE "$JUNK_RE" | sort -u
+}
+
+# Sibling-only fallback: the exact directories of hot files, one glob level
+# deep, so a huge package tree does not drag in every subdirectory.
+sibling_includes() {
+  printf '%s\n' "$HOT" \
+    | grep -E '\.(go|ts|tsx|js|jsx|py|rs|java|rb|sql|proto|graphql)$' \
+    | while read -r f; do d=$(dirname "$f"); [ "$d" = "." ] || echo "$d/*"; done \
+    | grep -vE "$JUNK_RE" | sort -u | paste -sd, -
+}
+
+measure() { # args: repomix args...; prints char count
+  bunx --bun repomix "$@" --compress --ignore "$IGNORE" \
+    --no-file-summary --stdout --quiet 2>/dev/null | wc -c | tr -d ' '
+}
+
+# Ladder: depth 3 (src/pkg/<area>), then 5, then siblings only, then drop.
+SCOPE=""; SCOPE_MODE="dirs"; INCLUDE_GLOBS=""
+for depth in 3 5; do
+  CANDIDATE=$(scope_at_depth "$depth" | tr '\n' ' ')
+  [ -z "${CANDIDATE// /}" ] && continue
+  # shellcheck disable=SC2086
+  SIZE=$(measure $CANDIDATE)
+  if [ "$SIZE" -le "$BUDGET_CHARS" ]; then SCOPE="$CANDIDATE"; break; fi
+  echo "pack: scope depth $depth is $((SIZE/1000))KB, over budget. Narrowing." >&2
+done
+
+if [ -z "${SCOPE// /}" ]; then
+  GLOBS=$(sibling_includes)
+  if [ -n "$GLOBS" ]; then
+    SIZE=$(measure . --include "$GLOBS")
+    if [ "$SIZE" -le "$BUDGET_CHARS" ]; then
+      SCOPE_MODE="siblings"; INCLUDE_GLOBS="$GLOBS"; SCOPE="siblings of changed files"
+      echo "pack: using sibling-only scope ($((SIZE/1000))KB)" >&2
+    fi
+  fi
+fi
+
+TMP1=$(mktemp) TMP2=$(mktemp) TMP3=$(mktemp)
+trap 'rm -f "$TMP1" "$TMP2" "$TMP3"' EXIT
+
+# ── layer 1: hot files, full bodies ───────────────────────────────────────
+printf '%s\n' "$HOT" | bunx --bun repomix --stdin --output-show-line-numbers \
+  --no-directory-structure --no-file-summary --stdout --quiet > "$TMP1" 2>/dev/null \
+  || echo "<!-- layer 1 failed -->" > "$TMP1"
+
+# ── layer 2: subsystem signatures ─────────────────────────────────────────
+if [ "$SCOPE_MODE" = "siblings" ]; then
+  bunx --bun repomix . --include "$INCLUDE_GLOBS" --compress --ignore "$IGNORE" \
+    --no-file-summary --stdout --quiet > "$TMP2" 2>/dev/null \
+    || echo "<!-- layer 2 failed -->" > "$TMP2"
+elif [ -n "${SCOPE// /}" ]; then
+  # shellcheck disable=SC2086
+  bunx --bun repomix $SCOPE --compress --ignore "$IGNORE" \
+    --no-file-summary --stdout --quiet > "$TMP2" 2>/dev/null \
+    || echo "<!-- layer 2 failed -->" > "$TMP2"
+else
+  echo "<!-- layer 2 dropped: the changed files span too much code to summarize under budget. Read files directly via layer 3. -->" > "$TMP2"
+  SCOPE="(dropped: diff too broad)"
+fi
+
+# ── layer 3: repo manifest ────────────────────────────────────────────────
+bunx --bun repomix --no-files --ignore "$IGNORE" \
+  --no-file-summary --stdout --quiet > "$TMP3" 2>/dev/null \
+  || echo "<!-- layer 3 failed -->" > "$TMP3"
+
+# ── assemble ──────────────────────────────────────────────────────────────
+{
+  echo "<!-- pack: layer 1 = changed files (full bodies, line numbers)"
+  echo "     layer 2 = subsystem signatures (bodies stripped)"
+  echo "     layer 3 = whole-repo file manifest. Read files directly for anything else. -->"
+  echo "<layer1_changed_files>"; cat "$TMP1"; echo "</layer1_changed_files>"
+  echo "<layer2_subsystem_signatures>"; cat "$TMP2"; echo "</layer2_subsystem_signatures>"
+  echo "<layer3_repo_manifest>"; cat "$TMP3"; echo "</layer3_repo_manifest>"
+} > "$OUT"
+
+# ── report ────────────────────────────────────────────────────────────────
+CHARS=$(wc -c < "$OUT" | tr -d ' ')
+TOKENS=$(( CHARS * 10 / 35 ))
+HOTN=$(printf '%s\n' "$HOT" | wc -l | tr -d ' ')
+
+echo "pack: $OUT"
+echo "pack: $HOTN changed files | scope: ${SCOPE% }"
+echo "pack: ~${TOKENS} tokens"
+
+if [ "$TOKENS" -lt 200000 ]; then
+  PICK="gpt-5.6-sol"
+elif [ "$TOKENS" -lt 800000 ]; then
+  PICK="kimi-k3 or claude-opus-5"
+else
+  PICK="too-large"
+fi
+[ "$PICK" = "too-large" ] \
+  && echo "pack: over 800K tokens. Review layer 1 only, or split the diff." \
+  || echo "pack: model pick: $PICK"
+
+# ── observability log ─────────────────────────────────────────────────────
+L1C=$(wc -c < "$TMP1" | tr -d ' '); L2C=$(wc -c < "$TMP2" | tr -d ' '); L3C=$(wc -c < "$TMP3" | tr -d ' ')
+printf '{"ts":"%s","repo":"%s","ref":"%s","hot_files":%s,"scope":"%s","l1_chars":%s,"l2_chars":%s,"l3_chars":%s,"est_tokens":%s,"model_pick":"%s"}\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(basename "$ROOT")" "${REF:-auto}" "$HOTN" "${SCOPE% }" "$L1C" "$L2C" "$L3C" "$TOKENS" "$PICK" >> "$HISTORY"
