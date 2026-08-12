@@ -92,3 +92,16 @@ family. A dead IPv6 route plus a far provider means requests fail at
 ```bash
 export NODE_OPTIONS="--dns-result-order=ipv4first --network-family-autoselection-attempt-timeout=5000"
 ```
+
+## extensions/factory
+
+An autonomous PR factory. Watches a tracker issue, dispatches worker runs
+(Cursor cloud or local), reviews the resulting PRs, and records every step
+in a SQLite event log so `/factory why` can explain any decision.
+
+```bash
+cd extensions/factory && bun install   # node_modules is gitignored
+```
+
+Needs `CURSOR_API_KEY` for cloud runs and `LINEAR_API_KEY` for Linear sync.
+Both optional. Without them the factory runs local dispatch only.
